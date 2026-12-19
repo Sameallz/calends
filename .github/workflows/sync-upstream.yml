@@ -5,7 +5,6 @@ on:
   workflow_dispatch:
 permissions:
   contents: write
-  workflows: write
 jobs:
   sync:
     runs-on: ubuntu-latest
@@ -19,5 +18,10 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git remote add upstream https://github.com/imetn/calends.git
           git fetch upstream
-          git merge upstream/main --no-edit --allow-unrelated-histories -X ours
+          git merge --no-commit --no-ff upstream/main --allow-unrelated-histories -X ours
+          if [ -f .git/MERGE_HEAD ]; then
+            find .github/workflows -type f ! -name 'sync-upstream.yml' -delete
+            git add -A .github/workflows
+            git commit --no-edit
+          fi
           git push origin main
