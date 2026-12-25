@@ -30,7 +30,7 @@ import {
 import { t } from '../../../shared/i18n.ts';
 import { FILE_MAX_BYTES, type FileMeta } from '../../../shared/files.ts';
 import { localTime } from '../../../shared/format.ts';
-import { confirmInOrder, type WriteVerification } from '../../../shared/assistant-result.ts';
+import { confirmInOrder, duplicateCreation, type WriteVerification } from '../../../shared/assistant-result.ts';
 import { modelDisplayName, type AssistantConfigView, type ErrorKind, type ProviderId } from '../../../shared/ai-providers.ts';
 import type { ApiMessage } from '../../../shared/deepseek.ts';
 import { dropOldImages } from '../../../shared/deepseek.ts';
@@ -39,10 +39,9 @@ import { FileSheet } from '../components/FileSheet.tsx';
 import { IconButton, Toolbar } from '../components/ui.tsx';
 import { api, getState, refresh } from '../store.ts';
 import { copyText, toast } from '../toast.ts';
-import { newSub } from './editor/new-sub.ts';
 import { draftKey, writeDraft } from './editor/draft.ts';
-import { appendTurn, draftMoney, followAfterScroll, headAlignDelta, interrupted, retryHistory, settleTurns } from './assistant-fields.ts';
-import { compressImage as compress, renderPdfToImages, setAssistantConfigured, takeHandoff, type HandoffReturn } from '../handoff.ts';
+import { appendTurn, followAfterScroll, headAlignDelta, interrupted, retryHistory, settleTurns } from './assistant-fields.ts';
+import { compressImage as compress, renderPdfToImages, setAssistantConfigured, takeHandoff, onDraftCreated, type HandoffReturn } from '../handoff.ts';
 import './assistant.css';
 import { Streamdown, type Components } from 'streamdown';
 import type { Part } from './assistant-chat.ts';
@@ -324,7 +323,7 @@ export function Assistant({ state, today, onOpen, switcher }: { state: AppState;
         toast(t('assistant.savedRefreshFailed'));
         return false;
       }
-      if (verified) toast(t('assistant.applied'));
+      if (verified) toast(t('assistant.applied'), { id: 'assistant-applied', position: 'top-center' });
       return verified;
     } catch (e) {
       const status = (e as { status?: number }).status;
@@ -340,9 +339,7 @@ export function Assistant({ state, today, onOpen, switcher }: { state: AppState;
   /** 全部确认：同一轮的草稿按出现顺序逐张执行（后面的可能依赖前面的，例如先建订阅再加成员） */
   const applyAll = async (turnId: string) => {
     const turn = chat.turns.find((x) => x.id === turnId);
-    if (turn?.role !== 'assistant') return;
-    if (turn.outcome && turn.outcome.status !== 'complete') return;
-    if (turn.parts.some((p) => p.kind === 'proposal' && p.state === 'unverified')) return;
+    if (turn?.role !== 'assistant' || !canApplyAll(turn)) return;
     await confirmInOrder(
       turn.parts.filter((p): p is Extract<Part, { kind: 'proposal' }> => p.kind === 'proposal' && (p.state === 'pending' || p.state === 'error')),
       (p) => applyProposal(turnId, p),
@@ -350,42 +347,32 @@ export function Assistant({ state, today, onOpen, switcher }: { state: AppState;
   };
 
   /** 编辑后再添加：用草稿填好新建表单 */
-  const editProposal = (p: Extract<Part, { kind: 'proposal' }>) => {
-    const a = p.args;
-    const after = p.preview.after as Partial<Subscription> | undefined;
-    const cyc = (a.cycle ?? after?.cycle ?? {}) as { unit?: Subscription['cycle']['unit']; every?: number };
-    const resolvedMethod =
-      after && 'methodId' in after
-        ? after.methodId
-        : a.method === null
-          ? undefined
-          : (state.methods.find((m) => m.id === a.method || m.name === a.method)?.id ?? state.settings.defaultMethodId);
-    const priced = draftMoney(a, p.preview);
-    const blank = newSub(String(a.start ?? after?.start ?? today), resolvedMethod, priced.currency ?? state.settings.baseCurrency);
-    const draft: Subscription = {
-      ...blank,
-      name: String(a.name ?? ''),
-      // 缺价格时沿用新建表单的默认值：价格框显示为空（占位 0.00），不预填预览之外的数
-      price: priced.amount ?? blank.price,
-      cycle: { unit: cyc.unit ?? 'month', every: Number(cyc.every ?? 1) },
-      ...(a.category ? { category: String(a.category) } : {}),
-      ...(a.region ? { region: String(a.region).toUpperCase() } : {}),
-      ...(a.url ? { url: String(a.url) } : {}),
-      ...(a.icon ? { icon: String(a.icon) } : {}),
-      ...(a.notes ? { notes: String(a.notes) } : {}),
-      ...(a.account ? { account: String(a.account) } : {}),
-      ...(a.status === 'trial' ? { status: 'trial' as const } : {}),
-      ...(a.trial_end ? { trialEnd: String(a.trial_end) } : {}),
-      ...(a.billing === 'postpaid' || after?.billing === 'postpaid' ? { billing: 'postpaid' as const } : {}),
-      ...(a.renewal === 'manual' || after?.renewal === 'manual' ? { renewal: 'manual' as const } : {}),
-      ...(after?.nextDue ? { nextDue: after.nextDue } : a.next_due ? { nextDue: String(a.next_due) } : {}),
-      ...(after?.end ? { end: after.end } : a.end ? { end: String(a.end) } : {}),
-      ...(after?.bundle ? { bundle: after.bundle } : {}),
-      ...(after?.perks?.length ? { perks: after.perks } : {}),
-      ...(Array.isArray(a.payments) && a.payments.length
-        ? { payments: (a.payments as Array<{ date: string; amount: number; note?: string }>).map((x) => ({ date: x.date, amount: x.amount, note: x.note })) }
-        : {}),
-    };
+  const editProposal = (turnId: string, p: Extract<Part, { kind: 'proposal' }>) => {
+    const after = p.preview.after as Subscription | undefined;
+    if (!after?.id || !after.cycle || getState().subscriptions.some((s) => s.id === after.id)) {
+      toast(t('mcp.error.staleRecord'));
+      return;
+    }
+    // Start from the validated record, including generated ids, history, contract,
+    // settlement, intro, perks and future phases. Do not rebuild from tool input.
+    const draft = structuredClone(after);
+    onDraftCreated.set(draft, (saved) => {
+      setPart(turnId, p.id, { state: 'applied', subId: saved.id, error: undefined });
+      setChat((c) =>
+        c.id === chat.id
+          ? {
+              ...c,
+              history: [
+                ...c.history,
+                {
+                  role: 'user',
+                  content: `[note] The user edited and saved this draft as subscription ${saved.id}. Read the saved record for its current details.`,
+                },
+              ],
+            }
+          : c,
+      );
+    });
     endHandoff();
     window.dispatchEvent(new CustomEvent('ledger:add', { detail: draft }));
   };
@@ -492,7 +479,7 @@ export function Assistant({ state, today, onOpen, switcher }: { state: AppState;
                         onRetry={retry}
                         onSetup={() => setSetup(true)}
                         onApply={(p) => void applyProposal(turn.id, p)}
-                        onEdit={editProposal}
+                        onEdit={(p) => editProposal(turn.id, p)}
                         onDismiss={(p) => setPart(turn.id, p.id, { state: 'dismissed' })}
                         onApplyAll={() => void applyAll(turn.id)}
                         onOpen={(id) => {
@@ -633,6 +620,23 @@ export function UserBubble({ turn, onPreviewImage }: { turn: Extract<ChatTurn, {
   );
 }
 
+export function canApplyAll(turn: Extract<ChatTurn, { role: 'assistant' }>) {
+  return (
+    turn.status === 'done' &&
+    (!turn.outcome || turn.outcome.status === 'complete') &&
+    !duplicateCreation(turn.parts.filter((p) => p.kind === 'proposal')) &&
+    !turn.parts.some(
+      (p) =>
+        p.kind === 'proposal' &&
+        (p.state === 'unverified' ||
+          (p.tool === 'batch_update_subscriptions' &&
+            (p.state === 'pending' || p.state === 'error') &&
+            Array.isArray(p.args.confirm_history) &&
+            p.args.confirm_history.length > 0)),
+    )
+  );
+}
+
 export function BotMessage(props: {
   turn: Extract<ChatTurn, { role: 'assistant' }>;
   state: AppState;
@@ -649,10 +653,10 @@ export function BotMessage(props: {
 }) {
   const { turn } = props;
   const pending = turn.parts.filter((p) => p.kind === 'proposal' && (p.state === 'pending' || p.state === 'error')).length;
+  const duplicate = pending > 1 && duplicateCreation(turn.parts.filter((p) => p.kind === 'proposal'));
   const incomplete = turn.outcome && turn.outcome.status !== 'complete';
   const lastText = turn.parts.findLastIndex((p) => p.kind === 'text');
   const text = turn.parts.flatMap((p, i) => (p.kind === 'text' && (!incomplete || i !== lastText) ? [p.text] : [])).join('\n\n');
-  const unverified = turn.parts.some((p) => p.kind === 'proposal' && p.state === 'unverified');
   const waiting = turn.status === 'streaming' && !turn.parts.length;
   return (
     <div className="as-bot">
@@ -690,8 +694,8 @@ export function BotMessage(props: {
         )}
         {pending > 1 && turn.status !== 'streaming' && (
           <div className="as-applyall">
-            <span>{t('assistant.card.pendingCount', { count: pending })}</span>
-            <button className="btn primary" onClick={props.onApplyAll} disabled={props.confirming || !!incomplete || unverified}>
+            <span>{duplicate ? t('core.insight.dup.title', { names: duplicate }) : t('assistant.card.pendingCount', { count: pending })}</span>
+            <button className="btn primary" onClick={props.onApplyAll} disabled={props.confirming || !canApplyAll(turn)}>
               <Check size={14} /> {t('assistant.card.applyAll')}
             </button>
           </div>
@@ -905,13 +909,30 @@ export function Composer({
       el.setSelectionRange(s.length, s.length);
     });
   }
-  // 高度随内容增长，最多约 8 行
+  // 旧浏览器不支持按内容自动增高。配置加载后提示可能换行，侧栏动画也会改变可用宽度。
+  const placeholder = disabled ? t('assistant.placeholderSetup') : t('assistant.placeholder');
   useLayoutEffect(() => {
     const el = area.current;
-    if (!el) return;
-    el.style.height = 'auto';
-    el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
-  }, [text]);
+    if (!el || CSS.supports('field-sizing', 'content')) return;
+    const fit = () => {
+      el.style.height = 'auto';
+      el.style.height = `${el.scrollHeight}px`;
+    };
+    fit();
+    let frame = 0;
+    let width = el.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (el.clientWidth === width) return;
+      width = el.clientWidth;
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(fit);
+    });
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+      cancelAnimationFrame(frame);
+    };
+  }, [text, placeholder]);
 
   const isSupportedAttachment = (f: File) => f.type.startsWith('image/') || f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf');
   const addFiles = async (files: Iterable<File>) => {
@@ -986,7 +1007,7 @@ export function Composer({
           rows={1}
           value={text}
           disabled={disabled}
-          placeholder={disabled ? t('assistant.placeholderSetup') : t('assistant.placeholder')}
+          placeholder={placeholder}
           onChange={(e) => setText(e.target.value)}
           onPaste={(e) => {
             const files = [...e.clipboardData.files].filter(isSupportedAttachment);
